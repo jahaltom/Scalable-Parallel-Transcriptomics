@@ -983,7 +983,73 @@ pheatmap(
 )
 
 dev.off()
+############################################################
+# 23B. ALL GENES EXPRESSION HEATMAP
+############################################################
 
+cat("\nGenerating all genes expression heatmap...\n")
+
+# Use existing VST or batch-adjusted VST matrix
+hm_all <- heatmap_matrix
+
+# Remove zero-variance genes to allow row scaling
+gene_variance <- apply(hm_all, 1, var)
+
+hm_all <- hm_all[
+    is.finite(gene_variance) & gene_variance > 0,
+    ,
+    drop = FALSE
+]
+
+# Sample annotations
+annotation_all <- data.frame(
+    Treatment = metadata$Treatment,
+    Sex = metadata$Sex,
+    Batch = metadata$Batch,
+    AgeMonths = metadata$AgeMonths,
+    row.names = rownames(metadata)
+)
+
+# Generate heatmap
+png(
+    "DESeq2_results/Heatmaps/All_Genes_Heatmap.png",
+    width = 3000,
+    height = 4000,
+    res = 300
+)
+
+pheatmap(
+    hm_all,
+    scale = "row",
+    annotation_col = annotation_all,
+    cluster_rows = FALSE,
+    cluster_cols = TRUE,
+    clustering_distance_cols = "euclidean",
+    clustering_method = "complete",
+    show_rownames = FALSE,
+    show_colnames = TRUE,
+    fontsize = 8,
+    fontsize_col = 6,
+    border_color = NA,
+    color = colorRampPalette(
+        c("navy", "white", "firebrick3")
+    )(100),
+    main = paste0(
+        "All Genes Expression Heatmap (",
+        nrow(hm_all),
+        " genes)"
+    )
+)
+
+dev.off()
+
+cat(
+    "\nAll genes heatmap generated:",
+    nrow(hm_all),
+    "genes across",
+    ncol(hm_all),
+    "samples.\n"
+)
 
 ############################################################
 # 24. LOAD PAIRWISE COMPARISONS FROM CONFIG
@@ -1091,7 +1157,7 @@ if(ANALYSIS_SPECIES == "human"){
 
     cat("\nMapping human pathway genes to mouse orthologs...\n")
 
-    biomart_url <- "https://asia.ensembl.org/biomart/martservice"
+    biomart_url <- "https://jun2026.archive.ensembl.org/biomart/martservice"
 
     output_dir <- "DESeq2_results/Heatmaps/Major_Pathways"
 
@@ -2286,8 +2352,90 @@ run_comparison <- function(group1, group2){
         "DOWN"
     )
     
+    ########################################################
+    # mtInfGenes PATHWAY ENRICHMENT
+    ########################################################
     
+    mtinf_genes <- unique(
+        toupper(pathway_gene_map$AnalysisGene)
+    )
     
+    # Subset DGE results to mtInfGenes
+    mtinf_res <- res_df %>%
+        filter(toupper(Symbol) %in% mtinf_genes)
+    
+  
+   
+    # Top 50 upregulated mtInfGenes
+    mtinf_up <- mtinf_res %>%
+        filter(log2FoldChange > 0, !is.na(pvalue)) %>%
+        arrange(pvalue) %>%
+        head(50) %>%
+        pull(Gene)
+    
+    # Top 50 downregulated mtInfGenes
+    mtinf_down <- mtinf_res %>%
+        filter(log2FoldChange < 0, !is.na(pvalue)) %>%
+        arrange(pvalue) %>%
+        head(50) %>%
+        pull(Gene)
+    
+  # Combine top 50 UP and top 50 DOWN mtInfGenes
+    mtinf_combined <- unique(c(mtinf_up, mtinf_down))
+    
+    run_enrichr(mtinf_up, "mtInfGenes_UP")
+    run_enrichr(mtinf_down, "mtInfGenes_DOWN")
+    run_enrichr(mtinf_combined, "mtInfGenes_COMBINED")
+    ########################################################
+    # mtInfGenes VOLCANO PLOT
+    ########################################################
+    
+    dir.create(
+        "DESeq2_results/Volcano/mtInfGenes",
+        recursive = TRUE,
+        showWarnings = FALSE
+    )
+    
+    if (nrow(mtinf_res) > 0) {
+    
+        png(
+            paste0(
+                "DESeq2_results/Volcano/mtInfGenes/",
+                comparison_name,
+                "_mtInfGenes_Volcano.png"
+            ),
+            width = 2500,
+            height = 1800,
+            res = 250
+        )
+    
+        print(
+            EnhancedVolcano(
+                mtinf_res,
+                lab = mtinf_res$Symbol,
+                x = "log2FoldChange",
+                y = "padj",
+                pCutoff = 0.05,
+                FCcutoff = 1,
+                pointSize = 2.0,
+                labSize = 3.0,
+                title = paste0(
+                    comparison_name,
+                    " - mtInfGenes"
+                ),
+                subtitle = paste(
+                    nrow(mtinf_res),
+                    "predefined mitochondrial/inflammatory genes"
+                ),
+                drawConnectors = TRUE,
+                widthConnectors = 0.3,
+                max.overlaps = 30,
+                legendPosition = "bottom"
+            )
+        )
+    
+        dev.off()
+    }
     ########################################################
     # GSEA - ALL GENES
     ########################################################
