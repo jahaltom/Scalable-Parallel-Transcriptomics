@@ -144,27 +144,88 @@ metadata <- read.delim(
 )
 
 ############################################################
-# STANDARDIZE AGE COLUMN
+# VALIDATE AND STANDARDIZE METADATA
 ############################################################
 
-if ("age (months)" %in% colnames(metadata)) {
+# Only these columns are universally required
+required_columns <- c("sample", "Treatment")
+
+missing_columns <- setdiff(
+    required_columns,
+    colnames(metadata)
+)
+
+if (length(missing_columns) > 0) {
+    stop(
+        "Missing required metadata columns: ",
+        paste(missing_columns, collapse = ", ")
+    )
+}
+
+# Validate required columns
+for (variable in required_columns) {
+
+    metadata[[variable]] <- trimws(
+        as.character(metadata[[variable]])
+    )
+
+    if (anyNA(metadata[[variable]]) ||
+        any(metadata[[variable]] == "")) {
+
+        stop(
+            "Missing or empty values in: ",
+            variable
+        )
+    }
+}
+
+if (anyDuplicated(metadata$sample)) {
+    stop("Duplicate sample names in metadata.")
+}
+
+# Optional age column standardization
+if ("age (months)" %in% colnames(metadata) &&
+    !"AgeMonths" %in% colnames(metadata)) {
+
     colnames(metadata)[
         colnames(metadata) == "age (months)"
     ] <- "AgeMonths"
 }
 
-if (!"AgeMonths" %in% colnames(metadata)) {
-    stop("AgeMonths column is missing from metadata.")
+# Optional numerical variables
+if ("AgeMonths" %in% colnames(metadata)) {
+    metadata$AgeMonths <- as.numeric(metadata$AgeMonths)
 }
 
-metadata$AgeMonths <- as.numeric(metadata$AgeMonths)
-
-if (anyNA(metadata$AgeMonths)) {
-    stop("AgeMonths contains missing or non-numeric values.")
+# Optional categorical variables
+if ("Sex" %in% colnames(metadata)) {
+    metadata$Sex <- factor(
+        toupper(trimws(as.character(metadata$Sex)))
+    )
 }
+
+if ("Batch" %in% colnames(metadata)) {
+    metadata$Batch <- factor(
+        trimws(as.character(metadata$Batch))
+    )
+}
+
+factor_columns <- unique(as.character(unlist(config$factor_columns, use.names = FALSE)))
+if (any(!factor_columns %in% names(metadata))) stop("Missing configured factor columns.")
+if ("sample" %in% factor_columns) stop("sample cannot be a factor column.")
+for (variable in factor_columns) {
+    values <- trimws(as.character(metadata[[variable]]))
+    values[values == ""] <- NA
+    metadata[[variable]] <- factor(values)
+}
+
+metadata$Treatment <- factor(metadata$Treatment)
 
 cat("\nMetadata:\n")
 print(metadata)
+
+cat("\nAvailable metadata columns:\n")
+print(colnames(metadata))
 
 cat("\nSamples per group:\n")
 print(table(metadata$Treatment))
@@ -265,101 +326,128 @@ metadata <- metadata[
 
 
 ############################################################
-# PREPARE DESEQ2 COVARIATES
+# PREPARE CONFIGURABLE DESEQ2 COVARIATES
 ############################################################
 
+# Prevent sample identifiers from entering the model
+if (any(COVARIATES %in% c("sample", "Treatment"))) {
+    stop(
+        "Do not include sample or Treatment in covariates."
+    )
+}
 
-############################################################
-# STANDARDIZE MODEL VARIABLES
-############################################################
-
-metadata$Treatment <- factor(metadata$Treatment)
-
-# Prevent uppercase/lowercase sex labels becoming
-# different factor levels.
-metadata$Sex <- factor(
-    toupper(trimws(as.character(metadata$Sex)))
-)
-
-# Batch is categorical, even if its labels are numeric.
-metadata$Batch <- factor(
-    trimws(as.character(metadata$Batch))
-)
-
-cat("\nSex distribution:\n")
-print(table(metadata$Sex, useNA = "ifany"))
-
-cat("\nBatch distribution:\n")
-print(table(metadata$Batch, useNA = "ifany"))
-
-
-# Verify all requested covariates exist
+# Verify requested covariates exist
 missing_covariates <- setdiff(
     COVARIATES,
     colnames(metadata)
 )
 
 if (length(missing_covariates) > 0) {
+
     stop(
-        "Covariates missing from metadata.tsv: ",
+        "Requested covariates missing from metadata.tsv: ",
         paste(missing_covariates, collapse = ", ")
     )
 }
 
-# Verify no missing values in model variables
-model_variables <- c("Treatment", COVARIATES)
+############################################################
+# STANDARDIZE MODEL VARIABLES
+############################################################
+
+model_variables <- unique(c(
+    "Treatment",
+    COVARIATES
+))
 
 for (variable in model_variables) {
 
-    if (any(is.na(metadata[[variable]]))) {
+    values <- metadata[[variable]]
+
+    # Automatically convert character and logical
+    # variables to categorical factors
+    if (is.character(values) || is.logical(values)) {
+
+        values <- trimws(as.character(values))
+        values[values == ""] <- NA
+        values <- factor(values)
+    }
+
+    # Remove unused factor levels
+    if (is.factor(values)) {
+        values <- droplevels(values)
+    }
+
+    # Validate missing values
+    if (anyNA(values)) {
         stop(
-            "Missing values found in model variable: ",
+            "Missing values in model variable: ",
             variable
         )
     }
-}
 
-# Convert categorical covariates to factors.
-# Leave numerical covariates numeric.
-for (variable in COVARIATES) {
-
-    if (is.character(metadata[[variable]]) ||
-        is.logical(metadata[[variable]])) {
-
-        metadata[[variable]] <- factor(metadata[[variable]])
-    }
-
-    if (is.factor(metadata[[variable]]) &&
-        nlevels(droplevels(metadata[[variable]])) < 2) {
+    # Validate numeric values
+    if (is.numeric(values) &&
+        any(!is.finite(values))) {
 
         stop(
-            "Categorical covariate has fewer than 2 levels: ",
+            "Non-finite values in model variable: ",
             variable
         )
     }
 
-    if (is.numeric(metadata[[variable]]) &&
-        length(unique(metadata[[variable]])) < 2) {
+    # Check for variation
+    if (length(unique(values)) < 2) {
 
         stop(
-            "Numeric covariate has no variation: ",
+            "Model variable has no variation: ",
             variable
         )
     }
+
+    metadata[[variable]] <- values
 }
 
 ############################################################
-# BUILD DESEQ2 DESIGN FORMULA
+# BUILD DYNAMIC DESEQ2 DESIGN FORMULA
 ############################################################
 
-design_variables <- c(COVARIATES, "Treatment")
+design_variables <- c(
+    COVARIATES,
+    "Treatment"
+)
 
 DESEQ2_DESIGN <- stats::reformulate(
     design_variables
 )
 
+cat("\nSelected covariates:\n")
+
+if (length(COVARIATES) == 0) {
+    cat("None\n")
+} else {
+    print(COVARIATES)
+}
+
 cat("\nDESeq2 design formula:\n")
 print(DESEQ2_DESIGN)
+
+############################################################
+# PRINT MODEL VARIABLE DISTRIBUTIONS
+############################################################
+
+for (variable in model_variables) {
+
+    cat("\nDistribution of", variable, ":\n")
+
+    if (is.factor(metadata[[variable]])) {
+
+        print(table(metadata[[variable]]))
+
+    } else {
+
+        print(summary(metadata[[variable]]))
+    }
+}
 
 
 
@@ -503,19 +591,17 @@ write.table(
 # CHECK BATCH CONFOUNDING AND CREATE DESEQ2 OBJECT
 ############################################################
 
-# Treatment-by-batch distribution
-batch_table <- table(
-    Treatment = metadata$Treatment,
-    Batch = metadata$Batch
-)
-
-cat("\nTreatment x Batch distribution:\n")
-print(batch_table)
-
-write.csv(
-    as.data.frame.matrix(batch_table),
-    "DESeq2_results/QC/Treatment_Batch_Table.csv"
-)
+# Dynamic categorical covariate QC
+qc_covariates <- unique(c(COVARIATES, intersect(c("Batch", "Sex"), names(metadata))))
+for (variable in qc_covariates) {
+    if (is.factor(metadata[[variable]]) || is.character(metadata[[variable]])) {
+        covariate_table <- table(metadata$Treatment, metadata[[variable]])
+        names(dimnames(covariate_table)) <- c("Treatment", variable)
+        print(covariate_table)
+        write.csv(as.data.frame.matrix(covariate_table),
+                  file.path("DESeq2_results/QC", paste0("Treatment_", variable, "_Table.csv")))
+    }
+}
 
 # Construct model matrix before creating DESeq2 object
 design_matrix <- model.matrix(
@@ -536,6 +622,8 @@ if (model_rank < model_columns) {
         "perfectly confounded. Review the batch table."
     )
 }
+
+if (nrow(design_matrix) <= model_rank) stop("No residual degrees of freedom for DESeq2.")
 
 cat("\nDESeq2 model terms:\n")
 print(colnames(design_matrix))
@@ -638,17 +726,11 @@ vst_matrix_batch_adjusted <- NULL
 
 if ("Batch" %in% COVARIATES) {
 
-    # Preserve the modeled biological Treatment effects.
-    # Age and Sex are retained as covariates in the model.
     visual_design <- model.matrix(
-        ~ AgeMonths + Sex + Treatment,
+        stats::reformulate(c(setdiff(COVARIATES, "Batch"), "Treatment")),
         data = metadata
     )
-
-    visual_full_design <- model.matrix(
-        ~ AgeMonths + Sex + Batch + Treatment,
-        data = metadata
-    )
+    visual_full_design <- model.matrix(DESEQ2_DESIGN, data = metadata)
 
     if (qr(visual_full_design)$rank == ncol(visual_full_design)) {
 
@@ -1002,13 +1084,11 @@ hm_all <- hm_all[
 ]
 
 # Sample annotations
-annotation_all <- data.frame(
-    Treatment = metadata$Treatment,
-    Sex = metadata$Sex,
-    Batch = metadata$Batch,
-    AgeMonths = metadata$AgeMonths,
-    row.names = rownames(metadata)
-)
+annotation_columns <- intersect(unique(c("Treatment", COVARIATES, "Sex", "Batch", "AgeMonths")), names(metadata))
+annotation_all <- metadata[colnames(hm_all), annotation_columns, drop = FALSE]
+annotation_all <- annotation_all[, vapply(annotation_all, function(x) {
+    length(unique(x[!is.na(x)])) > 1
+}, logical(1)), drop = FALSE]
 
 # Generate heatmap
 png(
@@ -1080,6 +1160,9 @@ print(comparisons)
 # LOAD MAJOR PATHWAY GENE LIST
 ############################################################
 
+pathway_gene_map <- data.frame(HumanGene = character(), AnalysisGene = character(),
+                               `Major Pathways` = character(), check.names = FALSE)
+if (file.exists("mtInfGenes.xlsx")) {
 pathway_genes <- readxl::read_excel(
     "mtInfGenes.xlsx",
     sheet = "mtInfGenes"
@@ -1405,6 +1488,10 @@ if(ANALYSIS_SPECIES == "human"){
     if (nrow(ortholog_map) == 0) {
         stop("No human-to-mouse orthologs were mapped.")
     }
+}
+
+} else {
+    message("mtInfGenes.xlsx absent; skipping targeted pathway analyses.")
 }
 
 ############################################################
@@ -2355,6 +2442,7 @@ run_comparison <- function(group1, group2){
     ########################################################
     # mtInfGenes PATHWAY ENRICHMENT
     ########################################################
+    if (nrow(pathway_gene_map) > 0) {
     
     mtinf_genes <- unique(
         toupper(pathway_gene_map$AnalysisGene)
@@ -2436,6 +2524,8 @@ run_comparison <- function(group1, group2){
     
         dev.off()
     }
+    }
+
     ########################################################
     # GSEA - ALL GENES
     ########################################################
