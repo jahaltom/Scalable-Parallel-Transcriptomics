@@ -1065,71 +1065,7 @@ pheatmap(
 )
 
 dev.off()
-############################################################
-# 23B. ALL GENES EXPRESSION HEATMAP
-############################################################
 
-cat("\nGenerating all genes expression heatmap...\n")
-
-# Use existing VST or batch-adjusted VST matrix
-hm_all <- heatmap_matrix
-
-# Remove zero-variance genes to allow row scaling
-gene_variance <- apply(hm_all, 1, var)
-
-hm_all <- hm_all[
-    is.finite(gene_variance) & gene_variance > 0,
-    ,
-    drop = FALSE
-]
-
-# Sample annotations
-annotation_columns <- intersect(unique(c("Treatment", COVARIATES, "Sex", "Batch", "AgeMonths")), names(metadata))
-annotation_all <- metadata[colnames(hm_all), annotation_columns, drop = FALSE]
-annotation_all <- annotation_all[, vapply(annotation_all, function(x) {
-    length(unique(x[!is.na(x)])) > 1
-}, logical(1)), drop = FALSE]
-
-# Generate heatmap
-png(
-    "DESeq2_results/Heatmaps/All_Genes_Heatmap.png",
-    width = 3000,
-    height = 4000,
-    res = 300
-)
-
-pheatmap(
-    hm_all,
-    scale = "row",
-    annotation_col = annotation_all,
-    cluster_rows = FALSE,
-    cluster_cols = TRUE,
-    clustering_distance_cols = "euclidean",
-    clustering_method = "complete",
-    show_rownames = FALSE,
-    show_colnames = TRUE,
-    fontsize = 8,
-    fontsize_col = 6,
-    border_color = NA,
-    color = colorRampPalette(
-        c("navy", "white", "firebrick3")
-    )(100),
-    main = paste0(
-        "All Genes Expression Heatmap (",
-        nrow(hm_all),
-        " genes)"
-    )
-)
-
-dev.off()
-
-cat(
-    "\nAll genes heatmap generated:",
-    nrow(hm_all),
-    "genes across",
-    ncol(hm_all),
-    "samples.\n"
-)
 
 ############################################################
 # 24. LOAD PAIRWISE COMPARISONS FROM CONFIG
@@ -2421,6 +2357,97 @@ run_comparison <- function(group1, group2){
                 output_file,
                 row.names = FALSE
             )
+
+            ################################################
+            # ENRICHR DOT PLOT
+            ################################################
+
+            if (!is.null(result_df) && nrow(result_df) > 0) {
+
+                plot_df <- result_df %>%
+                    dplyr::filter(
+                        !is.na(Adjusted.P.value),
+                        is.finite(Adjusted.P.value)
+                    ) %>%
+                    dplyr::arrange(Adjusted.P.value) %>%
+                    head(20) %>%
+                    dplyr::mutate(
+                        GeneCount = as.numeric(
+                            sub("/.*", "", Overlap)
+                        ),
+                        LogAdjustedP = -log10(
+                            pmax(
+                                Adjusted.P.value,
+                                .Machine$double.xmin
+                            )
+                        ),
+                        Term = factor(
+                            Term,
+                            levels = rev(unique(Term))
+                        )
+                    )
+
+                if (nrow(plot_df) > 0) {
+
+                    p_enrichr <- ggplot(
+                        plot_df,
+                        aes(
+                            x = LogAdjustedP,
+                            y = Term,
+                            size = GeneCount,
+                            color = Adjusted.P.value
+                        )
+                    ) +
+                        geom_point() +
+                        scale_color_gradient(
+                            low = "red",
+                            high = "blue"
+                        ) +
+                        scale_y_discrete(
+                            labels = function(x) {
+                                stringr::str_wrap(x, width = 55)
+                            }
+                        ) +
+                        geom_vline(
+                            xintercept = -log10(0.05),
+                            linetype = "dashed",
+                            color = "grey50"
+                        ) +
+                        theme_bw() +
+                        labs(
+                            title = paste(
+                                comparison_name,
+                                direction,
+                                sep = "\n"
+                            ),
+                            subtitle = database,
+                            x = "-log10(Adjusted P-value)",
+                            y = NULL,
+                            size = "Gene Count",
+                            color = "Adjusted P-value"
+                        ) +
+                        theme(
+                            plot.title = element_text(size = 11),
+                            plot.subtitle = element_text(size = 10),
+                            axis.text.y = element_text(size = 8),
+                            axis.text.x = element_text(size = 9),
+                            legend.text = element_text(size = 8),
+                            legend.title = element_text(size = 9)
+                        )
+
+                    ggsave(
+                        sub(
+                            "\\.csv$",
+                            "_Dotplot.png",
+                            output_file
+                        ),
+                        p_enrichr,
+                        width = 12,
+                        height = 10,
+                        dpi = 300
+                    )
+                }
+            }
         }
     }
     
@@ -2525,7 +2552,150 @@ run_comparison <- function(group1, group2){
         dev.off()
     }
     }
+    ########################################################
+    # GSEA - mtInfGenes ONLY
+    ########################################################
 
+    if (nrow(pathway_gene_map) > 0) {
+
+        cat("\nRunning mtInfGenes-specific GSEA...\n")
+
+        mtinf_ranked_df <- res_df %>%
+            dplyr::filter(
+                toupper(Symbol) %in%
+                    toupper(pathway_gene_map$AnalysisGene),
+                is.finite(stat),
+                !is.na(Symbol),
+                Symbol != ""
+            ) %>%
+            dplyr::arrange(desc(abs(stat))) %>%
+            dplyr::distinct(Symbol, .keep_all = TRUE)
+
+        mtinf_gene_list <- mtinf_ranked_df$stat
+
+        names(mtinf_gene_list) <- mtinf_ranked_df$Symbol
+        mtinf_gene_list <- sort(
+            mtinf_gene_list,
+            decreasing = TRUE
+        )
+
+        mtinf_gsea_dir <- file.path(
+            "DESeq2_results/GSEA",
+            "mtInfGenes"
+        )
+
+        dir.create(
+            mtinf_gsea_dir,
+            recursive = TRUE,
+            showWarnings = FALSE
+        )
+
+        # Save ranked genes used for GSEA
+        write.csv(
+            mtinf_ranked_df,
+            file.path(
+                mtinf_gsea_dir,
+                paste0(
+                    comparison_name,
+                    "_mtInfGenes_Ranked_Genes.csv"
+                )
+            ),
+            row.names = FALSE
+        )
+
+        if (length(mtinf_gene_list) >= 20) {
+
+            for (go_ont in c("BP", "CC", "MF")) {
+
+                cat(
+                    "\nRunning mtInfGenes GSEA:",
+                    go_ont, "\n"
+                )
+
+                gsea_mtinf <- clusterProfiler::gseGO(
+                    geneList = mtinf_gene_list,
+                    OrgDb = OrgDb,
+                    ont = go_ont,
+                    keyType = "SYMBOL",
+                    minGSSize = 10,
+                    maxGSSize = 500,
+                    pvalueCutoff = 1,
+                    pAdjustMethod = "BH",
+                    verbose = FALSE,
+                    seed = TRUE
+                )
+
+                gsea_mtinf_df <- as.data.frame(
+                    gsea_mtinf
+                )
+
+                write.csv(
+                    gsea_mtinf_df,
+                    file.path(
+                        mtinf_gsea_dir,
+                        paste0(
+                            comparison_name,
+                            "_mtInfGenes_GSEA_GO_",
+                            go_ont,
+                            ".csv"
+                        )
+                    ),
+                    row.names = FALSE
+                )
+
+                if (nrow(gsea_mtinf_df) > 0) {
+
+                    significant_gsea <- gsea_mtinf
+                    
+                    significant_gsea@result <- gsea_mtinf@result[
+                        !is.na(gsea_mtinf@result$p.adjust) &
+                        gsea_mtinf@result$p.adjust < 0.05,
+                        ,
+                        drop = FALSE
+                    ]
+                    if (nrow(as.data.frame(
+                        significant_gsea
+                    )) > 0) {
+
+                        p <- enrichplot::dotplot(
+                            significant_gsea,
+                            showCategory = 20
+                        ) +
+                            ggtitle(
+                                paste(
+                                    comparison_name,
+                                    "- mtInfGenes GSEA",
+                                    go_ont
+                                )
+                            )
+
+                        ggsave(
+                            file.path(
+                                mtinf_gsea_dir,
+                                paste0(
+                                    comparison_name,
+                                    "_mtInfGenes_GSEA_GO_",
+                                    go_ont,
+                                    "_Dotplot.png"
+                                )
+                            ),
+                            p,
+                            width = 10,
+                            height = 8,
+                            dpi = 300
+                        )
+                    }
+                }
+            }
+
+        } else {
+
+            cat(
+                "\nSkipping mtInfGenes GSEA:",
+                "insufficient ranked genes.\n"
+            )
+        }
+    }
     ########################################################
     # GSEA - ALL GENES
     ########################################################
@@ -2695,7 +2865,172 @@ for(comp in comparisons){
     )
 }
 
+############################################################
+# GLOBAL SIGNIFICANT DEGS EXPRESSION HEATMAP
+############################################################
 
+cat("\nGenerating global significant DEG heatmap...\n")
+
+global_sig_genes <- character(0)
+
+# Collect significant genes across all configured comparisons
+for (comp in comparisons) {
+
+    comparison_name <- paste0(
+        comp[1],
+        "_vs_",
+        comp[2]
+    )
+
+    comparison_name <- gsub(
+        "[^A-Za-z0-9._-]",
+        "_",
+        comparison_name
+    )
+
+    sig_file <- file.path(
+        "DESeq2_results/DGE",
+        paste0(comparison_name, "_Significant.csv")
+    )
+
+    if (file.exists(sig_file)) {
+
+        sig_df <- read.csv(
+            sig_file,
+            stringsAsFactors = FALSE
+        )
+
+        global_sig_genes <- union(
+            global_sig_genes,
+            sig_df$Gene
+        )
+    }
+}
+
+# Keep genes present in the expression matrix
+global_sig_genes <- intersect(
+    global_sig_genes,
+    rownames(heatmap_matrix)
+)
+
+cat(
+    "\nUnique significant DEGs across all comparisons:",
+    length(global_sig_genes),
+    "\n"
+)
+
+if (length(global_sig_genes) >= 2) {
+
+    # Subset expression matrix
+    hm_sig <- heatmap_matrix[
+        global_sig_genes,
+        ,
+        drop = FALSE
+    ]
+
+    # Remove zero-variance genes
+    gene_variance <- apply(hm_sig, 1, var)
+
+    hm_sig <- hm_sig[
+        is.finite(gene_variance) & gene_variance > 0,
+        ,
+        drop = FALSE
+    ]
+
+    if (nrow(hm_sig) >= 2) {
+
+        # Dynamic sample annotations
+        annotation_columns <- intersect(
+            unique(c(
+                "Treatment",
+                COVARIATES,
+                "Sex",
+                "Batch",
+                "AgeMonths"
+            )),
+            names(metadata)
+        )
+
+        annotation_sig <- metadata[
+            colnames(hm_sig),
+            annotation_columns,
+            drop = FALSE
+        ]
+
+        annotation_sig <- annotation_sig[
+            ,
+            vapply(
+                annotation_sig,
+                function(x) {
+                    length(unique(x[!is.na(x)])) > 1
+                },
+                logical(1)
+            ),
+            drop = FALSE
+        ]
+
+        # Save genes included in the heatmap
+        write.csv(
+            data.frame(
+                Gene = rownames(hm_sig),
+                Symbol = unname(
+                    gene_symbols[rownames(hm_sig)]
+                )
+            ),
+            "DESeq2_results/Heatmaps/Global_Significant_Genes.csv",
+            row.names = FALSE
+        )
+
+        # Generate global significant DEG heatmap
+        png(
+            "DESeq2_results/Heatmaps/Global_Significant_Genes_Heatmap.png",
+            width = 3000,
+            height = 4000,
+            res = 300
+        )
+
+        pheatmap(
+            hm_sig,
+            scale = "row",
+            annotation_col = annotation_sig,
+            cluster_rows = FALSE,
+            cluster_cols = TRUE,
+            clustering_distance_cols = "euclidean",
+            clustering_method = "complete",
+            show_rownames = FALSE,
+            show_colnames = TRUE,
+            fontsize = 8,
+            fontsize_col = 6,
+            border_color = NA,
+            color = colorRampPalette(
+                c("navy", "white", "firebrick3")
+            )(100),
+            main = paste0(
+                "Global Significant DEGs (",
+                nrow(hm_sig),
+                " genes)"
+            )
+        )
+
+        dev.off()
+
+        cat(
+            "\nGlobal significant DEG heatmap generated:",
+            nrow(hm_sig),
+            "genes across",
+            ncol(hm_sig),
+            "samples.\n"
+        )
+
+    } else {
+
+        cat("\nInsufficient variable significant genes.\n")
+    }
+
+} else {
+
+    cat("\nSkipping global heatmap: fewer than 2 significant DEGs.\n")
+}
 ############################################################
 # 27. SESSION INFO
 ############################################################
